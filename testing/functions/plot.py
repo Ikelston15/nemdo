@@ -131,7 +131,10 @@ def plot_stability_multi(
 
         h = attrs.h
         coor = attrs.coordinates
-        neigh_coor = attrs._neigh_coor
+        # NeMDO may use a different stencil (K) for the Laplacian
+        neigh_coor = getattr(attrs, '_neigh_coor_lap', attrs._neigh_coor) if diff_operator == "laplace" else attrs._neigh_coor
+        if weights is None:
+            continue
 
         n = len(coor)
         A = np.zeros((n, n))
@@ -179,7 +182,7 @@ def plot_stability_multi(
             linewidths=0,
             label=plot_label,
             zorder=3,
-            color=colors[kernel]
+            color=colors.get(kernel, "tab:orange")
         )
 
     ax.tick_params(labelsize=8)
@@ -277,6 +280,8 @@ def plot_resolving_p(
     for (resolution, kernel) in results.keys():
         attrs = results[(resolution, kernel)]
         sph_bool = False
+        if getattr(attrs, '_neigh_xy_lap', attrs._neigh_xy) is not attrs._neigh_xy:
+            raise ValueError(f"{kernel}: resolving power needs d/dx and the Laplacian on the same stencil size K")
 
         all_res_power_x, all_res_power_lap = resolving_power_real(
             w_x=attrs.x,
@@ -560,11 +565,13 @@ def plot_convergence(
 
     for k, v in results.items():
         poly_degree = k[1]
-        if poly_degree not in allowed:
+        if poly_degree not in allowed and not hasattr(poly_degree, 'laplace'):   # NemdoConfig
             continue
 
         s_value = 1.0 / float(k[0])
         l2_value = getattr(v, f"{derivative}_l2")
+        if l2_value is None:      # operator not part of this NemdoConfig
+            continue
 
         if poly_degree not in poly_data:
             poly_data[poly_degree] = {"s": [], "l2": []}
@@ -596,6 +603,11 @@ def plot_convergence(
     fig, ax = plt.subplots(figsize=figsize)
 
     order = [2, 4, 6, 8, "q_s", "wc2", "models"]
+    extra = [key for key in poly_data if key not in order]
+    extra_colors = plt.cm.viridis(np.linspace(0.0, 0.9, max(len(extra), 1)))
+    for key, c in zip(extra, extra_colors):
+        colors[key] = c
+    order = order + extra
     for key in order:
         if key not in poly_data:
             continue

@@ -180,3 +180,34 @@ models/trained_models/
 ## Particle Disorder Control
 Particle disorder is introduced in `functions/nodes.py`. Specifically, through the function: `random_matrix(...)`.
 This function enables controlled perturbations of the particle layout, allowing the robustness of the operators to be assessed on irregular point sets.
+---
+## Stencil Size and Cost vs. Accuracy
+
+`kernel='models'` is the paper's NeMDO: `nemdo_x` + `nemdo_lap`, both with stencil size K = 35.
+To run any other checkpoint or K, pass a `NemdoConfig` in `kernel_list` instead. Each operator
+gets its own checkpoint and K, and either can be left out:
+
+```python
+from functions.nemdo_operator import NemdoConfig, NemdoOperator, PRETRAINED
+
+cfg = NemdoConfig(x=PRETRAINED['nemdo_1'],                       # d/dx, K = 10
+                  laplace=NemdoOperator('path/to/lap_k20.pth', k=20),
+                  label='lap K=20')
+results = run([20, 50, 100], [cfg] * 3)
+```
+
+K is not stored in the checkpoints, so it has to match the `max_neighbours` the model was
+trained with (`training/main_import.py`). `model_class='auto'` works out the architecture,
+so models from `training/main_train_gpu.py` load unchanged. If K needs more nodes than the
+default 2h radius holds, the search radius and the boundary halo grow to fit.
+
+Every simulation records `weight_time` (wall time for its weights). NeMDO runs also keep
+`timing[op]`, split into kNN stencil, graph build and inference. Inference is the median of
+`repeats` passes, timed after a warm-up batch.
+
+`main_cost_accuracy.py` runs the whole sweep. Add your checkpoints to `OPERATORS` and
+`CONFIGS`, then:
+```bash
+python main_cost_accuracy.py
+```
+It prints a table and writes `results_cost_accuracy/cost_accuracy.csv` and error-vs-time plots.

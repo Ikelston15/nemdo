@@ -1,48 +1,45 @@
 """
 LIMIT 5 - Boundaries: one-sided stencils were never in training.
 
-Every training stencil is fully surrounded. Near a wall, half (or at a corner,
-three quarters) of the stencil is missing. The paper's own experiments avoid this
-(Taylor-Green vortex is periodic; the convergence test pads the domain with extra
-nodes so no stencil touches an edge - see create_nodes() in testing/functions/nodes.py).
+Every training stencil is fully surrounded. The paper's tests avoid walls
+(periodic Taylor-Green; create_nodes() pads the domain so no stencil reaches an edge).
+Here the cloud is cut at x = -0.5 and y = -0.5, leaving a bottom wall, a left wall
+and a corner, and the repo's gnn_weights() and LABFM are run on it as is.
 
-This test keeps 35 nearest neighbours that lie on one side of a wall (half-plane),
-in a 90 deg corner (quadrant), and at a node one row inside the wall.
+Search radii are widened so enough nodes are found next to the wall:
+NeMDO h = 4s (weights unchanged, still the 35 nearest; with the repo's 2s a corner
+node has ~12 nodes in range and gnn_weights() crashes); LABFM h = 2s (its default
+1.5s leaves a corner with ~7 nodes for 5 conditions).
 
-Look for: errors orders of magnitude above the interior row.
-(Your fork's training_bc/ module targets exactly this; this test shows why the
-shipped checkpoints need it.)
+Look for: wall and corner errors orders of magnitude above the interior.
+(Your fork's training_bc/ module targets this case.)
 """
 import numpy as np
-from nemdo_helper import k_nearest, nemdo_weights, lsq_weights, moment_error, summary, K_PAPER
+from repo_tools import grid_cloud, nemdo, labfm, moment_errors, summary
 
-N = 200
-rng = np.random.default_rng(5)
-g = np.arange(-10, 11).astype(float)
-X, Y = np.meshgrid(g, g)
-grid = np.column_stack([X.ravel(), Y.ravel()])
+coords, s = grid_cloud(30, 1.0, pad=12)
+coords = coords[(coords[:, 0] >= -0.5) & (coords[:, 1] >= -0.5)]   # walls at x=-0.5, y=-0.5
 
 
-def make(keep):
-    out = []
-    for _ in range(N):
-        pts = grid + rng.uniform(-0.5, 0.5, grid.shape)
-        c = pts[np.argmin(np.linalg.norm(grid, axis=1))]
-        off = pts - c
-        out.append(k_nearest(off[keep(off)], K_PAPER))
-    return np.array(out)
+def by_region(nxy, ex, el):
+    p = np.array(list(nxy)) + 0.5            # distance from each wall
+    dx, dy, far = p[:, 0], p[:, 1], 6 * s
+    regions = {
+        "interior":           (dx > far) & (dy > far),
+        "1 row in from wall": (dy >= 0.5 * s) & (dy < 1.5 * s) & (dx > far),
+        "on wall":            (dy < 0.5 * s) & (dx > far),
+        "corner":             (dx < 1.5 * s) & (dy < 1.5 * s),
+    }
+    return {k: (ex[m], el[m], m.sum()) for k, m in regions.items()}
 
 
-cases = {
-    "interior (training type)":   make(lambda o: np.ones(len(o), bool)),
-    "1 row inside wall (y>=-1.5)": make(lambda o: o[:, 1] >= -1.5),
-    "on wall (half-plane y>=0)":   make(lambda o: o[:, 1] >= -1e-9),
-    "corner (quadrant x,y>=0)":    make(lambda o: (o[:, 0] >= -1e-9) & (o[:, 1] >= -1e-9)),
-}
+wx, wl, nxy = nemdo(coords, s, h=4 * s)
+nn = by_region(nxy, *moment_errors(wx, wl, nxy, s))
+lb = labfm(coords, s, h=2 * s)
+lbr = by_region(lb[2], *moment_errors(*lb, s)) if lb else None
 
-print(f"{'stencil':30} | {'op':>3} | NeMDO moment error           | least-squares")
-for name, st in cases.items():
-    for op in ["x", "lap"]:
-        e_nn = moment_error(op, st, nemdo_weights(op, st))
-        e_ls = moment_error(op, st, lsq_weights(op, st))
-        print(f"{name:30} | {op:>3} | {summary(e_nn)} | {e_ls.mean():.0e}")
+print(f"{'region':20} | {'nodes':>5} | {'op':>3} | NeMDO moment error           | LABFM")
+for region, (ex, el, n) in nn.items():
+    for op, e, j in [("x", ex, 0), ("lap", el, 1)]:
+        ref = f"{lbr[region][j].mean():.0e}" if lbr else "failed"
+        print(f"{region:20} | {n:5d} | {op:>3} | {summary(e)} | {ref}")

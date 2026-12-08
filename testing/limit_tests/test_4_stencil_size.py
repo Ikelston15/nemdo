@@ -1,22 +1,37 @@
 """
-LIMIT 4 - Fixed stencil size, but no error if you use another one.
+LIMIT 4 - One model, one stencil size.
 
-The paper's Limitations section says each model is trained for one stencil size
-(35 for nemdo_x / nemdo_lap). The GNN, however, accepts any number of nodes, so a
-solver with adaptive neighbour lists (or a node near a boundary that has fewer
-neighbours) gets weights back silently. This test shows how wrong they are.
+The repo's gnn_weights() hard-codes `num_neighbours = 35`. To ask what the SAME
+trained model does with another stencil size, this script takes the repo function's
+source, changes only that one number, and runs it. Nothing else differs.
 
-Look for: the error is lowest at K = 35 and climbs on both sides, with no warning.
-Least-squares works for any K >= 6.
+The network accepts any number of nodes without error, so a solver feeding it a
+different size gets weights back silently.
+
+Look for: the error lowest at K = 35 and rising on both sides.
+(LABFM is not shown: it uses every node within its radius, whatever the count.)
 """
-from nemdo_helper import perturbed_grid_stencils, nemdo_weights, lsq_weights, moment_error, summary
+import inspect
+import repo_tools                                   # sets path and working directory
+import functions.nemdo_operator as repo_op          # repo
+from repo_tools import grid_cloud, count_in_box, moment_errors, summary
 
-N = 300
-print(f"{'K':>3} | {'op':>3} | NeMDO moment error           | least-squares")
+SRC = inspect.getsource(repo_op.gnn_weights)
+assert "num_neighbours = 35" in SRC
+
+
+def gnn_weights_with_k(K):
+    ns = dict(vars(repo_op))
+    exec(SRC.replace("num_neighbours = 35", f"num_neighbours = {K}"), ns)
+    return ns["gnn_weights"]
+
+
+coords, s = grid_cloud(30, 1.0, pad=10)
+print(f"{'K':>3} | {'op':>3} | NeMDO moment error")
 for K in [12, 20, 28, 35, 42, 50, 70]:
-    st = perturbed_grid_stencils(N, eps=1.0, K=K, seed=4)
-    for op in ["x", "lap"]:
-        e_nn = moment_error(op, st, nemdo_weights(op, st))
-        e_ls = moment_error(op, st, lsq_weights(op, st))
-        tag = "  <- trained size" if K == 35 else ""
-        print(f"{K:3d} | {op:>3} | {summary(e_nn)} | {e_ls.mean():.0e}{tag}")
+    # h = 3s: search radius 6s holds ~110 nodes, enough for K = 70
+    wx, wl, _, _, nxy = gnn_weights_with_k(K)(coords, 3 * s, "cloud", count_in_box(coords))
+    ex, el = moment_errors(wx, wl, nxy, s)
+    tag = "  <- trained size" if K == 35 else ""
+    print(f"{K:3d} | {'x':>3} | {summary(ex)}{tag}")
+    print(f"{'':3} | {'lap':>3} | {summary(el)}")

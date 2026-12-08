@@ -1,65 +1,60 @@
 """
 LIMIT 7 - Global properties a PDE solver needs: conservation and stability.
 
-NeMDO predicts weights one stencil at a time. Nothing ties w_ij (node i looking at j)
-to w_ji (node j looking at i). Two consequences, tested on a PERIODIC disordered
-cloud (so there are no boundaries at all):
+NeMDO predicts each stencil on its own; nothing ties w_ij to w_ji.
+ (a) Conservation: SPH makes w_ij = -w_ji, which is why it conserves momentum.
+     Without it, the sum over all nodes of d(phi)/dx for a periodic phi (= the
+     integral of a derivative over a period, exactly 0) is not 0.
+ (b) Stability: for du/dt = -D_x u (advection) and du/dt = L u (diffusion), an
+     eigenvalue with POSITIVE real part is a mode that grows however small the step.
+The paper (Appendix E.2) reports no growing Laplacian modes on a non-periodic
+cloud; this checks a periodic one with no boundaries at all.
 
- (a) Conservation. SPH gradients are built antisymmetric (w_ij = -w_ji), which is why
-     SPH conserves momentum exactly. A non-antisymmetric operator does not: the sum
-     over all nodes of d(phi)/dx for a periodic phi should be 0 (it is the integral of
-     a derivative over a period) and will not be.
- (b) Stability. Assemble the global matrices D_x and L. For advection du/dt = -D_x u and
-     diffusion du/dt = L u, any eigenvalue with POSITIVE real part is a mode that grows
-     without bound in time, however small the time step.
+How the repo code is used: the periodic cloud is copied into a 3x3 tiling, and the
+repo's gnn_weights() / LABFM evaluate only the central copy (they only process nodes
+inside [-0.5, 0.5]^2), so every stencil wraps around. The matrices are then built as
+in the paper's Appendix B.3.2: G[i,j] = w_ij, G[i,i] = -sum_j w_ij.
+LABFM is a reference only: it is not antisymmetric or guaranteed stable either.
 
-The least-squares operator is shown for reference: it is not antisymmetric or
-guaranteed stable either. The point is that NeMDO gives no guarantee here, and the
-test lets you check the paper's claim (Appendix E.2) that it is the most stable.
-
-Runtime: ~1-2 min (dense eigenvalues of 900x900 matrices).
+Runtime: ~1-2 minutes (dense eigenvalues of 900x900 matrices).
 """
 import numpy as np
 from scipy.spatial import cKDTree
-from nemdo_helper import nemdo_weights, lsq_weights, K_PAPER
+from repo_tools import nemdo, labfm, random_matrix
 
-n, eps = 30, 1.0                          # 30x30 nodes on the unit torus, training noise level
+n, eps = 30, 1.0
 s = 1.0 / n
-rng = np.random.default_rng(7)
 g = (np.arange(n) + 0.5) * s
 X, Y = np.meshgrid(g, g)
-pts = (np.column_stack([X.ravel(), Y.ravel()]) + rng.uniform(-eps * s / 2, eps * s / 2, (n * n, 2))) % 1.0
+X = X + random_matrix(1, X.shape, s, eps)
+Y = Y + random_matrix(2, Y.shape, s, eps)
+base = np.column_stack([X.ravel(), Y.ravel()]) % 1.0 - 0.5          # one period in [-0.5, 0.5)
+tiled = np.concatenate([base + [i, j] for i in (-1, 0, 1) for j in (-1, 0, 1)])
+lookup = cKDTree(base + 0.5, boxsize=1.0)                            # wrapped point -> index in base
+index_of = lambda p: lookup.query((np.asarray(p) + 0.5) % 1.0)[1]
 
-tree = cKDTree(pts, boxsize=1.0)
-_, nbr = tree.query(pts, k=K_PAPER)        # nbr[:, 0] is the node itself
-off = pts[nbr] - pts[:, None, :]
-off -= np.round(off)                       # periodic minimum-image offsets
-off[:, 0] = 0.0
-
-phi = np.sin(2 * np.pi * pts[:, 0]) * np.cos(2 * np.pi * pts[:, 1]) + np.cos(4 * np.pi * pts[:, 0])
-
-
-def assemble(w):
-    """(D phi)_i = sum_j (phi_j - phi_i) w_ij  ->  dense matrix."""
-    N = len(pts)
-    D = np.zeros((N, N))
-    rows = np.repeat(np.arange(N), K_PAPER)
-    np.add.at(D, (rows, nbr.ravel()), w.ravel())
-    D[np.arange(N), np.arange(N)] -= w.sum(1)
-    return D
+phi = np.sin(2 * np.pi * base[:, 0]) * np.cos(2 * np.pi * base[:, 1]) + np.cos(4 * np.pi * base[:, 0])
 
 
-for name, fn in [("NeMDO", nemdo_weights), ("least-squares", lsq_weights)]:
-    Dx, L = assemble(fn("x", off)), assemble(fn("lap", off))
-    off_diag = Dx - np.diag(np.diag(Dx))
-    antisym = np.linalg.norm(off_diag + off_diag.T) / np.linalg.norm(off_diag)
+def assemble(w, neigh_xy):
+    G = np.zeros((len(base), len(base)))
+    for node, offsets in neigh_xy.items():
+        i = index_of(node)
+        cols = index_of(np.array(node) + offsets)
+        np.add.at(G[i], cols, w[node])
+        G[i, i] -= w[node].sum()
+    return G
+
+
+for name, out in [("NeMDO", nemdo(tiled, s)), ("LABFM", labfm(tiled, s))]:
+    wx, wl, nxy = out
+    Dx, L = assemble(wx, nxy), assemble(wl, nxy)
+    W = Dx - np.diag(np.diag(Dx))
     dphi = Dx @ phi
-    cons = abs(dphi.sum()) / np.abs(dphi).sum()
-    adv = np.linalg.eigvals(-Dx).real.max()
-    dif = np.linalg.eigvals(L).real.max()
+    eig_L = np.linalg.eigvals(L)
     print(f"\n{name}")
-    print(f"  ||W + W^T|| / ||W||   (0 = antisymmetric, like SPH)      : {antisym:.2e}")
-    print(f"  |sum_i dphi/dx| / sum_i |dphi/dx|  (0 = conservative)     : {cons:.2e}")
-    print(f"  max Re(eig) advection  -D_x  (> 0 means growing modes)   : {adv:+.3e}")
-    print(f"  max Re(eig) diffusion   L    (> 0 means growing modes)   : {dif:+.3e}")
-    print(f"     (for scale: largest |eig| of L = {np.abs(np.linalg.eigvals(L)).max():.2e})")
+    print(f"  ||W + W^T|| / ||W||               (0 = antisymmetric, like SPH): {np.linalg.norm(W + W.T) / np.linalg.norm(W):.2e}")
+    print(f"  |sum_i dphi/dx| / sum_i |dphi/dx|  (0 = conservative)          : {abs(dphi.sum()) / np.abs(dphi).sum():.2e}")
+    print(f"  max Re(eig) of -D_x, advection     (> 0 = growing modes)       : {np.linalg.eigvals(-Dx).real.max():+.3e}")
+    print(f"  max Re(eig) of  L,   diffusion     (> 0 = growing modes)       : {eig_L.real.max():+.3e}")
+    print(f"     for scale, largest |eig| of L = {np.abs(eig_L).max():.2e}")
